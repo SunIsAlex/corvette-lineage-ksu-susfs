@@ -41,9 +41,9 @@ jobs:
       - name: Checkout builder repo
         uses: actions/checkout@v4
 
-      - name: Maximize free disk space
+      - name: Check & free disk space quickly
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo rm -rf /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
           df -h
 
       - name: Install build dependencies
@@ -56,10 +56,17 @@ jobs:
       - name: Fetch AOSP Clang (r563880c - exact LineageOS 23.2 toolchain)
         id: clang
         run: |
-          CLANG_DIR="$GITHUB_WORKSPACE/toolchain/clang-r563880c"
-          mkdir -p "$CLANG_DIR"
-          curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-16.0.0_r4/clang-r563880c.tar.gz" \
-            | tar -xz -C "$CLANG_DIR"
+          set -euo pipefail
+          PREBUILTS_DIR="$GITHUB_WORKSPACE/toolchain-repo"
+          git clone --depth=1 --filter=blob:none --no-checkout \
+            --branch android-16.0.0_r4 \
+            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 \
+            "$PREBUILTS_DIR"
+          cd "$PREBUILTS_DIR"
+          git sparse-checkout init --cone
+          git sparse-checkout set clang-r563880c
+          git checkout
+          CLANG_DIR="$PREBUILTS_DIR/clang-r563880c"
           "$CLANG_DIR/bin/clang" --version
           echo "clang_dir=$CLANG_DIR" >> "$GITHUB_OUTPUT"
 
