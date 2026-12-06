@@ -1,0 +1,390 @@
+name: Build LineageOS 23.2 Kernel (corvette + KernelSU-Next + SUSFS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      lineage_branch:
+        description: 'LineageOS kernel branch'
+        required: true
+        default: 'lineage-23.2'
+        type: string
+      ksu_ref:
+        description: 'KernelSU-Next git branch or tag'
+        required: true
+        default: 'dev'
+        type: string
+      susfs_branch:
+        description: 'simonpunk/susfs4ksu git branch'
+        required: true
+        default: 'gki-android14-6.1'
+        type: string
+      lineage_build_date:
+        description: 'Official LineageOS build date (YYYY-MM-DD or latest)'
+        required: true
+        default: 'latest'
+        type: string
+      publish_release:
+        description: 'Publish artifacts to GitHub Releases'
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build corvette KernelSU-Next + SUSFS
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout builder repo
+        uses: actions/checkout@v4
+
+      - name: Maximize free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio curl flex git kmod libelf-dev \
+            libssl-dev lz4 python3 rsync unzip zip zstd dwarves pahole
+
+      - name: Fetch AOSP Clang (r563880c - exact LineageOS 23.2 toolchain)
+        id: clang
+        run: |
+          CLANG_DIR="$GITHUB_WORKSPACE/toolchain/clang-r563880c"
+          mkdir -p "$CLANG_DIR"
+          curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-16.0.0_r4/clang-r563880c.tar.gz" \
+            | tar -xz -C "$CLANG_DIR"
+          "$CLANG_DIR/bin/clang" --version
+          echo "clang_dir=$CLANG_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve official LineageOS boot.img metadata
+        id: los
+        run: |
+          python3 - <<'EOF'
+          import json, os, urllib.request
+
+          req_date = "${{ inputs.lineage_build_date }}".strip()
+          api_url = "https://download.lineageos.org/api/v2/devices/corvette/builds"
+          with urllib.request.urlopen(api_url, timeout=30) as r:
+              builds = json.load(r)
+
+          if not builds:
+              raise RuntimeError("No LineageOS builds returned for corvette")
+
+          chosen = None
+          if req_date == "latest" or not req_date:
+              chosen = builds[0]
+          else:
+              for b in builds:
+                  if b.get("date") == req_date:
+                      chosen = b
+                      break
+          if chosen is None:
+              raise RuntimeError(f"Requested build date {req_date} not found; available: {[b.get('date') for b in builds[:5]]}")
+
+          boot_file = next((f for f in chosen["files"] if f["filename"] == "boot.img"), None)
+          if boot_file is None:
+              raise RuntimeError("boot.img not found in LineageOS build metadata")
+
+          print(f"Selected LineageOS build: {chosen['date']}")
+          print(f"Official boot.img URL: {boot_file['url']}")
+          print(f"Official boot.img SHA256: {boot_file['sha256']}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"build_date={chosen['date']}\n")
+              out.write(f"boot_url={boot_file['url']}\n")
+              out.write(f"boot_sha256={boot_file['sha256']}\n")
+          EOF
+
+      - name: Download & verify official LineageOS boot.img
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/official"
+          curl -fsSL "${{ steps.los.outputs.boot_url }}" -o "$GITHUB_WORKSPACE/official/boot.img"
+          echo "${{ steps.los.outputs.boot_sha256 }}  $GITHUB_WORKSPACE/official/boot.img" | sha256sum -c -
+
+      - name: Extract exact kernel commit & version from official boot.img
+        id: official_info
+        run: |
+          python3 - <<'EOF'
+          import os, re
+
+          with open(os.environ["GITHUB_WORKSPACE"] + "/official/boot.img", "rb") as f:
+              data = f.read()
+
+          m = re.search(rb"Linux version ([0-9]+\.[0-9]+\.[0-9]+[^\x00\n]*)", data)
+          if not m:
+              raise RuntimeError("Could not find Linux version banner in official boot.img")
+          banner = m.group(1).decode("utf-8", "replace")
+          uts = banner.split()[0]
+          print("Official banner:", banner)
+          print("Official utsrelease:", uts)
+
+          cm = re.search(r"-g([0-9a-f]{7,40})", uts)
+          commit = cm.group(1) if cm else ""
+          print("Official kernel commit:", commit)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"official_banner={banner}\n")
+              out.write(f"official_uts={uts}\n")
+              out.write(f"official_commit={commit}\n")
+          EOF
+
+      - name: Clone kernel, KernelSU-Next, and susfs4ksu
+        id: sources
+        run: |
+          BRANCH="${{ inputs.lineage_branch }}"
+          OFFICIAL_COMMIT="${{ steps.official_info.outputs.official_commit }}"
+
+          git clone --depth=50 --branch "$BRANCH" \
+            https://github.com/LineageOS/android_kernel_oneplus_sm8650.git \
+            "$GITHUB_WORKSPACE/kernel"
+
+          cd "$GITHUB_WORKSPACE/kernel"
+          if [ -n "$OFFICIAL_COMMIT" ]; then
+            if git cat-file -e "${OFFICIAL_COMMIT}^{commit}" 2>/dev/null; then
+              git checkout --detach "$OFFICIAL_COMMIT"
+              echo "Checked out exact official kernel commit: $OFFICIAL_COMMIT"
+            else
+              echo "Commit $OFFICIAL_COMMIT not in shallow history, fetching deeper..."
+              git fetch --depth=300 origin "$BRANCH"
+              if git cat-file -e "${OFFICIAL_COMMIT}^{commit}" 2>/dev/null; then
+                git checkout --detach "$OFFICIAL_COMMIT"
+                echo "Checked out exact official kernel commit: $OFFICIAL_COMMIT"
+              else
+                echo "::warning::Exact commit $OFFICIAL_COMMIT not found; staying on HEAD $(git rev-parse --short=12 HEAD)"
+              fi
+            fi
+          fi
+          KERNEL_SHA="$(git rev-parse --short=12 HEAD)"
+          echo "Kernel HEAD: $KERNEL_SHA"
+
+          # Clone KernelSU-Next (full history needed by Kbuild for KSU_VERSION git rev-list count)
+          git clone --branch "${{ inputs.ksu_ref }}" \
+            https://github.com/KernelSU-Next/KernelSU-Next.git \
+            "$GITHUB_WORKSPACE/kernel/KernelSU-Next"
+          KSU_SHA="$(git -C "$GITHUB_WORKSPACE/kernel/KernelSU-Next" rev-parse --short=10 HEAD)"
+          echo "KernelSU-Next HEAD: $KSU_SHA"
+
+          # Clone susfs4ksu
+          git clone --depth=1 --branch "${{ inputs.susfs_branch }}" \
+            https://gitlab.com/simonpunk/susfs4ksu.git \
+            "$GITHUB_WORKSPACE/susfs4ksu"
+          SUSFS_SHA="$(git -C "$GITHUB_WORKSPACE/susfs4ksu" rev-parse --short=10 HEAD)"
+          echo "susfs4ksu HEAD: $SUSFS_SHA"
+
+          echo "kernel_sha=$KERNEL_SHA" >> "$GITHUB_OUTPUT"
+          echo "ksu_sha=$KSU_SHA" >> "$GITHUB_OUTPUT"
+          echo "susfs_sha=$SUSFS_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Integrate KernelSU-Next + SUSFS patches
+        run: |
+          set -euo pipefail
+          KDIR="$GITHUB_WORKSPACE/kernel"
+          SDIR="$GITHUB_WORKSPACE/susfs4ksu"
+
+          # 1. Wire KernelSU-Next into drivers/
+          cd "$KDIR/drivers"
+          ln -sf "../KernelSU-Next/kernel" kernelsu
+          grep -q "kernelsu" Makefile || printf "\nobj-\$(CONFIG_KSU) += kernelsu/\n" >> Makefile
+          grep -q 'drivers/kernelsu/Kconfig' Kconfig || sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' Kconfig
+
+          # 2. Apply SUSFS patch to KernelSU-Next
+          cd "$KDIR/KernelSU-Next"
+          echo "=== Applying 10_enable_susfs_for_ksu.patch to KernelSU-Next ==="
+          if ! patch -p1 --forward --batch --fuzz=3 < "$SDIR/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch"; then
+            echo "::error::Failed to apply 10_enable_susfs_for_ksu.patch cleanly!"
+            find . -name "*.rej" -exec sh -c 'echo "=== REJ: $1 ==="; cat "$1"' _ {} \;
+            exit 1
+          fi
+
+          # 3. Copy SUSFS source/headers and apply kernel patch
+          cd "$KDIR"
+          cp -v "$SDIR/kernel_patches/fs/susfs.c" fs/susfs.c
+          cp -v "$SDIR/kernel_patches/include/linux/susfs.h" include/linux/susfs.h
+          cp -v "$SDIR/kernel_patches/include/linux/susfs_def.h" include/linux/susfs_def.h
+
+          echo "=== Applying 50_add_susfs_in_gki-android14-6.1.patch to kernel ==="
+          if ! patch -p1 --forward --batch --fuzz=3 < "$SDIR/kernel_patches/50_add_susfs_in_gki-android14-6.1.patch"; then
+            echo "::error::Failed to apply 50_add_susfs_in_gki-android14-6.1.patch cleanly!"
+            find . -name "*.rej" -exec sh -c 'echo "=== REJ: $1 ==="; cat "$1"' _ {} \;
+            exit 1
+          fi
+
+          # 4. Apply any custom local fix patches if present in builder repo
+          if [ -d "$GITHUB_WORKSPACE/patches" ]; then
+            for p in "$GITHUB_WORKSPACE"/patches/*.patch; do
+              [ -e "$p" ] || continue
+              echo "=== Applying custom patch $(basename "$p") ==="
+              patch -p1 --forward --batch < "$p"
+            done
+          fi
+
+          # 5. Remove abi_gki_protected_exports_* so official vendor/system_dlkm modules (Wi-Fi etc.) are never blocked
+          rm -f "$KDIR/android/abi_gki_protected_exports_aarch64" \
+                "$KDIR/android/abi_gki_protected_exports_x86_64"
+
+          # 6. Strip -dirty from setlocalversion so utsrelease/vermagic stays identical to official LineageOS
+          sed -i "s/printf '%s' -dirty/printf '%s' ''/g" "$KDIR/scripts/setlocalversion"
+
+      - name: Configure & Build Kernel Image
+        run: |
+          set -euo pipefail
+          KDIR="$GITHUB_WORKSPACE/kernel"
+          OUT="$GITHUB_WORKSPACE/out"
+          CLANG_BIN="${{ steps.clang.outputs.clang_dir }}/bin"
+          export PATH="$CLANG_BIN:$PATH"
+
+          MAKE_ARGS=(
+            O="$OUT"
+            ARCH=arm64
+            LLVM=1
+            LLVM_IAS=1
+            HOSTCC=clang
+            HOSTCXX=clang++
+            HOSTLD=ld.lld
+            HOSTAR=llvm-ar
+            CONFIG_OPLUS_DEVICE_DTBS=y
+            CONFIG_CORVETTE_DTB=y
+          )
+
+          cd "$KDIR"
+
+          echo "=== Step 1: Base gki_defconfig ==="
+          make "${MAKE_ARGS[@]}" gki_defconfig
+
+          echo "=== Step 2: Merge LineageOS pineapple + oplus GKI configs ==="
+          ARCH=arm64 scripts/kconfig/merge_config.sh -m -O "$OUT" \
+            "$OUT/.config" \
+            arch/arm64/configs/vendor/pineapple_GKI.config \
+            arch/arm64/configs/vendor/oplus/pineapple_GKI.config
+
+          echo "=== Step 3: Enable KernelSU-Next + SUSFS (pure stealth root) ==="
+          scripts/config --file "$OUT/.config" \
+            -e KSU \
+            -d KSU_DEBUG \
+            -e KSU_SUSFS \
+            -e KSU_SUSFS_SUS_PATH \
+            -e KSU_SUSFS_SUS_MOUNT \
+            -e KSU_SUSFS_SUS_KSTAT \
+            -e KSU_SUSFS_SPOOF_UNAME \
+            -e KSU_SUSFS_ENABLE_LOG \
+            -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+            -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+            -e KSU_SUSFS_OPEN_REDIRECT \
+            -e KSU_SUSFS_SUS_MAP \
+            -e KSU_SUSFS_PRIORITY_UID_FILTER
+
+          make "${MAKE_ARGS[@]}" olddefconfig
+
+          echo "=== Verifying key KSU/SUSFS/OPLUS config values ==="
+          grep -E '^CONFIG_(KSU|OPLUS_CHARGER|OPLUS_CHG_VOOCPHY|MODVERSIONS|MODULE_SIG|LOCALVERSION)' "$OUT/.config" || true
+
+          echo "=== Step 4: Compiling Image with $(nproc) threads ==="
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" Image
+
+          echo "=== Built kernel release ==="
+          cat "$OUT/include/config/kernel.release"
+          ls -lh "$OUT/arch/arm64/boot/Image"
+
+      - name: Repack official boot.img, build AnyKernel3 zip & SUSFS module
+        id: pack
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/out"
+          DIST="$GITHUB_WORKSPACE/dist"
+          mkdir -p "$DIST" "$GITHUB_WORKSPACE/repack"
+
+          KREL="$(cat "$OUT/include/config/kernel.release")"
+          BUILD_DATE="${{ steps.los.outputs.build_date }}"
+          TAG_BASE="corvette-lineage23.2-${BUILD_DATE}-${KREL}-ksunext-susfs"
+          echo "krel=$KREL" >> "$GITHUB_OUTPUT"
+          echo "tag_base=$TAG_BASE" >> "$GITHUB_OUTPUT"
+
+          # 1. Extract magiskboot (x86_64) from official Magisk release APK
+          MAGISK_URL="$(curl -fsSL https://api.github.com/repos/topjohnwu/Magisk/releases/latest \
+            | python3 -c 'import sys,json; a=json.load(sys.stdin)["assets"]; print(next(x["browser_download_url"] for x in a if x["name"].startswith("Magisk-") and x["name"].endswith(".apk")))')"
+          echo "Downloading Magisk APK for magiskboot: $MAGISK_URL"
+          curl -fsSL "$MAGISK_URL" -o "$GITHUB_WORKSPACE/repack/magisk.apk"
+          unzip -p "$GITHUB_WORKSPACE/repack/magisk.apk" lib/x86_64/libmagiskboot.so > "$GITHUB_WORKSPACE/repack/magiskboot"
+          chmod +x "$GITHUB_WORKSPACE/repack/magiskboot"
+
+          # 2. Unpack official boot.img, swap kernel Image, repack
+          cd "$GITHUB_WORKSPACE/repack"
+          cp "$GITHUB_WORKSPACE/official/boot.img" ./boot.img
+          ./magiskboot unpack boot.img
+          cp "$OUT/arch/arm64/boot/Image" ./kernel
+          ./magiskboot repack boot.img "$DIST/${TAG_BASE}-boot.img"
+
+          # 3. Package AnyKernel3 flashable zip
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git "$GITHUB_WORKSPACE/AnyKernel3"
+          cp "$GITHUB_WORKSPACE/anykernel/anykernel.sh" "$GITHUB_WORKSPACE/AnyKernel3/anykernel.sh"
+          chmod 755 "$GITHUB_WORKSPACE/AnyKernel3/anykernel.sh"
+          cp "$OUT/arch/arm64/boot/Image" "$GITHUB_WORKSPACE/AnyKernel3/Image"
+          rm -rf "$GITHUB_WORKSPACE/AnyKernel3/.git" "$GITHUB_WORKSPACE/AnyKernel3/README.md"
+          cd "$GITHUB_WORKSPACE/AnyKernel3"
+          zip -r9 "$DIST/${TAG_BASE}-AnyKernel3.zip" ./*
+
+          # 4. Package matching ksu_module_susfs.zip from susfs4ksu
+          cd "$GITHUB_WORKSPACE/susfs4ksu/ksu_module_susfs"
+          zip -r9 "$DIST/ksu_module_susfs-${{ steps.sources.outputs.susfs_sha }}.zip" ./*
+
+          # 5. Copy official stock boot.img reference info & checksums
+          cd "$DIST"
+          sha256sum ./* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh "$DIST"
+
+      - name: Run automated safety & ABI verification
+        run: |
+          export PATH="${{ steps.clang.outputs.clang_dir }}/bin:$PATH"
+          python3 "$GITHUB_WORKSPACE/scripts/verify_build.py" \
+            --official-boot "$GITHUB_WORKSPACE/official/boot.img" \
+            --repacked-boot "$GITHUB_WORKSPACE/dist/${{ steps.pack.outputs.tag_base }}-boot.img" \
+            --kernel-image "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image" \
+            --dot-config "$GITHUB_WORKSPACE/out/.config" \
+            --kernel-release "$GITHUB_WORKSPACE/out/include/config/kernel.release" \
+            --vmlinux "$GITHUB_WORKSPACE/out/vmlinux"
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.tag_base }}
+          path: dist/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v${{ steps.los.outputs.build_date }}-${{ steps.sources.outputs.kernel_sha }}-r${{ github.run_number }}"
+          NOTES=$(cat <<EOF
+          ## OnePlus Ace 3 Pro (\`corvette\`) — LineageOS 23.2 + KernelSU-Next + SUSFS
+
+          - **LineageOS Build Date**: \`${{ steps.los.outputs.build_date }}\`
+          - **Kernel Release**: \`${{ steps.pack.outputs.krel }}\` (matches official \`${{ steps.official_info.outputs.official_uts }}\`)
+          - **LineageOS Kernel Commit**: \`${{ steps.sources.outputs.kernel_sha }}\` (\`${{ inputs.lineage_branch }}\`)
+          - **KernelSU-Next Commit**: \`${{ steps.sources.outputs.ksu_sha }}\` (\`${{ inputs.ksu_ref }}\`)
+          - **SUSFS Commit**: \`${{ steps.sources.outputs.susfs_sha }}\` (\`${{ inputs.susfs_branch }}\`)
+          - **Compiler**: AOSP \`clang-r563880c\` (Clang 21)
+
+          ### Flashing
+          1. **Fastboot (recommended)**:
+             \`\`\`bash
+             fastboot flash boot ${{ steps.pack.outputs.tag_base }}-boot.img
+             fastboot reboot
+             \`\`\`
+          2. **Recovery / Kernel Flasher**: flash \`${{ steps.pack.outputs.tag_base }}-AnyKernel3.zip\`.
+          3. Install **KernelSU-Next Manager** APK, then flash \`ksu_module_susfs-${{ steps.sources.outputs.susfs_sha }}.zip\` inside KernelSU-Next Manager if you want to configure SUSFS rules via \`ksu_susfs\`.
+          4. **Rollback**: flash the official LineageOS \`boot.img\` from \`https://download.lineageos.org/devices/corvette/builds\`.
+          EOF
+          )
+          gh release create "$TAG" "$GITHUB_WORKSPACE"/dist/* \
+            --title "corvette LineageOS 23.2 (${{ steps.los.outputs.build_date }}) — KernelSU-Next + SUSFS" \
+            --notes "$NOTES"
