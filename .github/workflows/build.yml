@@ -147,17 +147,29 @@ jobs:
               out.write(f"official_commit={commit}\n")
           EOF
 
-      - name: Clone kernel, KernelSU-Next, and susfs4ksu
+      - name: Clone kernel, modules, devicetrees, KernelSU-Next, and susfs4ksu
         id: sources
         run: |
+          set -euo pipefail
           BRANCH="${{ inputs.lineage_branch }}"
           OFFICIAL_COMMIT="${{ steps.official_info.outputs.official_commit }}"
+          KROOT="$GITHUB_WORKSPACE/src/kernel/oneplus"
+          KDIR="$KROOT/sm8650"
+          mkdir -p "$KROOT"
 
           git clone --depth=50 --branch "$BRANCH" \
             https://github.com/LineageOS/android_kernel_oneplus_sm8650.git \
-            "$GITHUB_WORKSPACE/kernel"
+            "$KDIR"
 
-          cd "$GITHUB_WORKSPACE/kernel"
+          git clone --depth=1 --branch "$BRANCH" \
+            https://github.com/LineageOS/android_kernel_oneplus_sm8650-modules.git \
+            "$KROOT/sm8650-modules"
+
+          git clone --depth=1 --branch "$BRANCH" \
+            https://github.com/LineageOS/android_kernel_oneplus_sm8650-devicetrees.git \
+            "$KROOT/sm8650-devicetrees"
+
+          cd "$KDIR"
           if [ -n "$OFFICIAL_COMMIT" ]; then
             if git cat-file -e "${OFFICIAL_COMMIT}^{commit}" 2>/dev/null; then
               git checkout --detach "$OFFICIAL_COMMIT"
@@ -179,8 +191,8 @@ jobs:
           # Clone KernelSU-Next (full history needed by Kbuild for KSU_VERSION git rev-list count)
           git clone --branch "${{ inputs.ksu_ref }}" \
             "https://github.com/${{ inputs.ksu_repo }}.git" \
-            "$GITHUB_WORKSPACE/kernel/KernelSU-Next"
-          KSU_SHA="$(git -C "$GITHUB_WORKSPACE/kernel/KernelSU-Next" rev-parse --short=10 HEAD)"
+            "$KDIR/KernelSU-Next"
+          KSU_SHA="$(git -C "$KDIR/KernelSU-Next" rev-parse --short=10 HEAD)"
           echo "KernelSU-Next HEAD: $KSU_SHA"
 
           # Clone susfs4ksu
@@ -190,6 +202,7 @@ jobs:
           SUSFS_SHA="$(git -C "$GITHUB_WORKSPACE/susfs4ksu" rev-parse --short=10 HEAD)"
           echo "susfs4ksu HEAD: $SUSFS_SHA"
 
+          echo "kdir=$KDIR" >> "$GITHUB_OUTPUT"
           echo "kernel_sha=$KERNEL_SHA" >> "$GITHUB_OUTPUT"
           echo "ksu_sha=$KSU_SHA" >> "$GITHUB_OUTPUT"
           echo "susfs_sha=$SUSFS_SHA" >> "$GITHUB_OUTPUT"
@@ -197,7 +210,7 @@ jobs:
       - name: Integrate KernelSU-Next + SUSFS patches
         run: |
           set -euo pipefail
-          KDIR="$GITHUB_WORKSPACE/kernel"
+          KDIR="${{ steps.sources.outputs.kdir }}"
           SDIR="$GITHUB_WORKSPACE/susfs4ksu"
 
           # 1. Wire KernelSU-Next (dev-susfs already includes SUSFS KSU integration) into drivers/
@@ -238,7 +251,7 @@ jobs:
       - name: Configure & Build Kernel Image
         run: |
           set -euo pipefail
-          KDIR="$GITHUB_WORKSPACE/kernel"
+          KDIR="${{ steps.sources.outputs.kdir }}"
           OUT="$GITHUB_WORKSPACE/out"
           CLANG_BIN="${{ steps.clang.outputs.clang_dir }}/bin"
           export PATH="$CLANG_BIN:$PATH"
