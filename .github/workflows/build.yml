@@ -8,10 +8,15 @@ on:
         required: true
         default: 'lineage-23.2'
         type: string
-      ksu_ref:
-        description: 'KernelSU-Next git branch or tag'
+      ksu_repo:
+        description: 'KernelSU-Next git repository (owner/repo)'
         required: true
-        default: 'dev'
+        default: 'pershoot/KernelSU-Next'
+        type: string
+      ksu_ref:
+        description: 'KernelSU-Next git branch or tag (SUSFS pre-integrated)'
+        required: true
+        default: 'dev-susfs'
         type: string
       susfs_branch:
         description: 'simonpunk/susfs4ksu git branch'
@@ -173,7 +178,7 @@ jobs:
 
           # Clone KernelSU-Next (full history needed by Kbuild for KSU_VERSION git rev-list count)
           git clone --branch "${{ inputs.ksu_ref }}" \
-            https://github.com/KernelSU-Next/KernelSU-Next.git \
+            "https://github.com/${{ inputs.ksu_repo }}.git" \
             "$GITHUB_WORKSPACE/kernel/KernelSU-Next"
           KSU_SHA="$(git -C "$GITHUB_WORKSPACE/kernel/KernelSU-Next" rev-parse --short=10 HEAD)"
           echo "KernelSU-Next HEAD: $KSU_SHA"
@@ -195,22 +200,13 @@ jobs:
           KDIR="$GITHUB_WORKSPACE/kernel"
           SDIR="$GITHUB_WORKSPACE/susfs4ksu"
 
-          # 1. Wire KernelSU-Next into drivers/
+          # 1. Wire KernelSU-Next (dev-susfs already includes SUSFS KSU integration) into drivers/
           cd "$KDIR/drivers"
           ln -sf "../KernelSU-Next/kernel" kernelsu
           grep -q "kernelsu" Makefile || printf "\nobj-\$(CONFIG_KSU) += kernelsu/\n" >> Makefile
           grep -q 'drivers/kernelsu/Kconfig' Kconfig || sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' Kconfig
 
-          # 2. Apply SUSFS patch to KernelSU-Next
-          cd "$KDIR/KernelSU-Next"
-          echo "=== Applying 10_enable_susfs_for_ksu.patch to KernelSU-Next ==="
-          if ! patch -p1 --forward --batch --fuzz=3 < "$SDIR/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch"; then
-            echo "::error::Failed to apply 10_enable_susfs_for_ksu.patch cleanly!"
-            find . -name "*.rej" -exec sh -c 'echo "=== REJ: $1 ==="; cat "$1"' _ {} \;
-            exit 1
-          fi
-
-          # 3. Copy SUSFS source/headers and apply kernel patch
+          # 2. Copy SUSFS source/headers and apply kernel patch
           cd "$KDIR"
           cp -v "$SDIR/kernel_patches/fs/susfs.c" fs/susfs.c
           cp -v "$SDIR/kernel_patches/include/linux/susfs.h" include/linux/susfs.h
